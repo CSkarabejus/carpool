@@ -363,7 +363,6 @@
       document.body.classList.add('light-theme');
       elements.metaThemeColor.setAttribute('content', '#ffffff');
     }
-    updateMapThemeTiles();
   }
 
   // --- CALCULATION ENGINE ---
@@ -945,11 +944,9 @@
 
   function getTileUrlForTheme() {
     if (mapUsingOsmFallback) {
-      return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+      return 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png';
     }
-    return state.darkTheme
-      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-      : 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+    return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
   }
 
   function updateMapThemeTiles() {
@@ -960,7 +957,7 @@
     }
     mapTileLayer = window.L.tileLayer(url, {
       maxZoom: 19,
-      attribution: '&copy; OpenStreetMap, &copy; CARTO'
+      attribution: '&copy; OpenStreetMap contributors'
     });
     mapTileLayer.on('tileerror', () => {
       if (!mapUsingOsmFallback) {

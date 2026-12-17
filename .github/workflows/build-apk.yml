@@ -11,17 +11,18 @@ permissions:
 jobs:
   build:
     name: Build Native Android APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
+          cache: 'gradle'
 
       - name: Prepare Offline Web Assets
         run: |
@@ -30,9 +31,18 @@ jobs:
 
       - name: Build APK with Gradle
         working-directory: android
+        env:
+          ANDROID_USER_HOME: ${{ runner.temp }}/.android
         run: |
+          set -o pipefail
+          mkdir -p "$ANDROID_USER_HOME"
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          if ! ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle-build.log; then
+            grep -E "FAILURE:|What went wrong|Caused by:|Execution failed" gradle-build.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
 
       - name: Rename APK Output
         run: |

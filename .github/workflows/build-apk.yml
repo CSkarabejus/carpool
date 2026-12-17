@@ -26,7 +26,7 @@ jobs:
       - name: Prepare Offline Web Assets
         run: |
           mkdir -p android/app/src/main/assets
-          cp index.html style.css app.js qrcode.min.js manifest.json favicon.png icon-192.png icon-512.png icon.svg android/app/src/main/assets/
+          cp index.html style.css leaflet.css app.js leaflet.min.js qrcode.min.js manifest.json favicon.png icon-192.png icon-512.png icon.svg android/app/src/main/assets/
 
       - name: Build APK with Gradle
         working-directory: android

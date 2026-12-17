@@ -16,6 +16,7 @@
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="apple-touch-icon" href="icon-192.png">
   
+  <link rel="stylesheet" href="leaflet.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -177,6 +178,44 @@
 
           <!-- MODE 1: Distance + Consumption -->
           <div id="modeDistanceSection">
+            <!-- Map Route Planner (Start -> Stops/Detours -> Destination) -->
+            <div class="route-planner" id="routePlanner">
+              <div class="route-planner-header">
+                <div class="route-planner-title">
+                  <span>🗺️ Route &amp; Map</span>
+                  <span class="offline-pill" id="routeOfflineBadge" style="display: none;">Offline · Manual km</span>
+                </div>
+                <button type="button" class="label-badge route-toggle-btn" id="toggleRoutePlannerBtn">Hide Map</button>
+              </div>
+
+              <div class="route-planner-body" id="routePlannerBody">
+                <div class="waypoints-list" id="waypointsContainer">
+                  <!-- Waypoints dynamically rendered (Start, Stops/Detours, Destination) -->
+                </div>
+
+                <div class="route-actions-row">
+                  <button type="button" class="route-action-btn" id="addStopBtn">+ Add Stop / Detour</button>
+                  <button type="button" class="route-action-btn" id="reverseRouteBtn" title="Reverse route order">⇅ Reverse</button>
+                  <button type="button" class="route-calc-btn" id="calcRouteBtn">Calculate Route</button>
+                </div>
+
+                <div class="map-pick-banner" id="mapPickBanner" style="display: none;">
+                  <span id="mapPickText">📌 Tap anywhere on the map to set stop</span>
+                  <button type="button" class="map-pick-cancel" id="cancelMapPickBtn">Cancel</button>
+                </div>
+
+                <div class="route-map-container" id="routeMapWrapper">
+                  <div id="routeMap" class="route-map"></div>
+                  <button type="button" class="map-size-btn" id="toggleMapSizeBtn" title="Expand/shrink map" aria-label="Toggle map size">⤢</button>
+                </div>
+
+                <div class="route-summary-bar" id="routeSummaryBar" style="display: none;">
+                  <div class="route-summary-main" id="routeSummaryMain"></div>
+                  <div class="route-legs-list" id="routeLegsList"></div>
+                </div>
+              </div>
+            </div>
+
             <!-- Distance Input -->
             <div class="form-group">
               <div class="label-row">
@@ -486,6 +525,7 @@
   </div>
 
   <script src="qrcode.min.js"></script>
+  <script src="leaflet.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

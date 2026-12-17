@@ -28,6 +28,17 @@
     carWear: 2,
     wearMode: 'percent', // 'percent' | 'fixed'
 
+    // Route & Map State
+    routePlannerOpen: true,
+    waypoints: [
+      { id: 'wp-start', query: '', label: '', lat: null, lon: null },
+      { id: 'wp-end', query: '', label: '', lat: null, lon: null }
+    ],
+    routeDistanceMeters: null,
+    routeDurationSeconds: null,
+    routeLegs: [],
+    activeMapPickId: null,
+
     // Storage
     cars: [],
     history: []
@@ -49,6 +60,25 @@
     includeDriverToggle: document.getElementById('includeDriverToggle'),
     driverSplitDesc: document.getElementById('driverSplitDesc'),
     splitBadge: document.getElementById('splitBadge'),
+
+    // Route & Map Planner
+    routePlanner: document.getElementById('routePlanner'),
+    routeOfflineBadge: document.getElementById('routeOfflineBadge'),
+    toggleRoutePlannerBtn: document.getElementById('toggleRoutePlannerBtn'),
+    routePlannerBody: document.getElementById('routePlannerBody'),
+    waypointsContainer: document.getElementById('waypointsContainer'),
+    addStopBtn: document.getElementById('addStopBtn'),
+    reverseRouteBtn: document.getElementById('reverseRouteBtn'),
+    calcRouteBtn: document.getElementById('calcRouteBtn'),
+    mapPickBanner: document.getElementById('mapPickBanner'),
+    mapPickText: document.getElementById('mapPickText'),
+    cancelMapPickBtn: document.getElementById('cancelMapPickBtn'),
+    routeMapWrapper: document.getElementById('routeMapWrapper'),
+    routeMap: document.getElementById('routeMap'),
+    toggleMapSizeBtn: document.getElementById('toggleMapSizeBtn'),
+    routeSummaryBar: document.getElementById('routeSummaryBar'),
+    routeSummaryMain: document.getElementById('routeSummaryMain'),
+    routeLegsList: document.getElementById('routeLegsList'),
 
     // Inputs
     distanceInput: document.getElementById('distanceInput'),
@@ -152,12 +182,25 @@
 
   let deferredPrompt = null;
   let calculationResult = {};
+  let mapInstance = null;
+  let mapTileLayer = null;
+  let mapUsingOsmFallback = false;
+  let routeHaloLayer = null;
+  let routeLineLayer = null;
+  let waypointMarkers = {};
+  let nextStopSeq = 1;
+  let routeAbortController = null;
+  const searchTimers = {};
+  const searchControllers = {};
 
   // --- INITIALIZATION ---
   function init() {
     loadSettings();
     loadCars();
     loadHistory();
+    renderWaypoints();
+    initRouteMap();
+    updateOnlineStatus();
     setupEventListeners();
     applyUnitSystemUI();
     applyTheme();
@@ -301,6 +344,12 @@
     // Update car shortcuts for current unit system
     renderCarShortcuts();
 
+    // Sync route distance & leg summaries if a route is active
+    if (state.routeDistanceMeters !== null) {
+      syncDistanceInputFromRoute();
+      renderRouteSummary();
+    }
+
     // Currency symbols
     elements.heroCurrency.textContent = state.currency;
     elements.currencySymbols.forEach(el => el.textContent = state.currency);
@@ -314,6 +363,7 @@
       document.body.classList.add('light-theme');
       elements.metaThemeColor.setAttribute('content', '#ffffff');
     }
+    updateMapThemeTiles();
   }
 
   // --- CALCULATION ENGINE ---
@@ -497,6 +547,9 @@
       elements.tabDirectFuel.setAttribute('aria-selected', 'false');
       elements.modeDistanceSection.style.display = 'block';
       elements.modeDirectSection.style.display = 'none';
+      if (mapInstance && state.routePlannerOpen) {
+        setTimeout(() => mapInstance.invalidateSize(), 60);
+      }
       calculate();
     });
 
@@ -556,7 +609,18 @@
       elements.roundTripBtn.style.color = state.isRoundTrip ? 'var(--primary)' : 'var(--text-muted)';
       elements.roundTripBtn.style.fontWeight = state.isRoundTrip ? '700' : '500';
       elements.roundTripBtn.textContent = state.isRoundTrip ? '🔄 Return Trip (2x Active)' : '🔄 Return Trip (2x)';
+      renderRouteSummary();
       calculate();
+    });
+
+    // Clear route distance link when user manually edits distance
+    elements.distanceInput.addEventListener('input', () => {
+      if (state.routeDistanceMeters !== null) {
+        state.routeDistanceMeters = null;
+        state.routeDurationSeconds = null;
+        state.routeLegs = [];
+        renderRouteSummary();
+      }
     });
 
     // Input changes triggers calculate
@@ -611,6 +675,7 @@
       state.isRoundTrip = false;
       elements.roundTripBtn.textContent = '🔄 Return Trip (2x)';
       elements.roundTripBtn.style.color = 'var(--text-muted)';
+      resetRoutePlanner();
       calculate();
       showToast('Values cleared');
     });
@@ -631,7 +696,90 @@
     elements.toggleViewBtn.addEventListener('click', () => {
       document.body.classList.toggle('fullscreen-mode');
       vibrate(15);
+      if (mapInstance) {
+        setTimeout(() => mapInstance.invalidateSize(), 260);
+      }
     });
+
+    // Route & Map Planner Controls
+    if (elements.toggleRoutePlannerBtn && elements.routePlannerBody) {
+      elements.toggleRoutePlannerBtn.addEventListener('click', () => {
+        vibrate(10);
+        state.routePlannerOpen = !state.routePlannerOpen;
+        elements.routePlannerBody.style.display = state.routePlannerOpen ? 'flex' : 'none';
+        elements.toggleRoutePlannerBtn.textContent = state.routePlannerOpen ? 'Hide Map' : 'Show Map';
+        if (state.routePlannerOpen && mapInstance) {
+          setTimeout(() => mapInstance.invalidateSize(), 60);
+        }
+      });
+    }
+
+    if (elements.toggleMapSizeBtn && elements.routeMapWrapper) {
+      elements.toggleMapSizeBtn.addEventListener('click', () => {
+        vibrate(10);
+        const expanded = elements.routeMapWrapper.classList.toggle('expanded');
+        elements.toggleMapSizeBtn.textContent = expanded ? '⤡' : '⤢';
+        if (mapInstance) {
+          setTimeout(() => mapInstance.invalidateSize(), 270);
+        }
+      });
+    }
+
+    if (elements.addStopBtn) {
+      elements.addStopBtn.addEventListener('click', () => {
+        vibrate(15);
+        if (state.waypoints.length >= 10) {
+          showToast('Maximum 8 intermediate stops reached');
+          return;
+        }
+        const newStop = {
+          id: `wp-stop-${nextStopSeq++}`,
+          query: '',
+          label: '',
+          lat: null,
+          lon: null
+        };
+        state.waypoints.splice(state.waypoints.length - 1, 0, newStop);
+        renderWaypoints();
+        const inputEl = document.querySelector(`[data-wp-input="${newStop.id}"]`);
+        if (inputEl) inputEl.focus();
+      });
+    }
+
+    if (elements.reverseRouteBtn) {
+      elements.reverseRouteBtn.addEventListener('click', () => {
+        vibrate(15);
+        state.waypoints.reverse();
+        renderWaypoints();
+        syncMapMarkers();
+        const resolvedCount = state.waypoints.filter(w => w.lat !== null && w.lon !== null).length;
+        if (resolvedCount >= 2) {
+          calculateRoute(false);
+        }
+      });
+    }
+
+    if (elements.calcRouteBtn) {
+      elements.calcRouteBtn.addEventListener('click', () => {
+        vibrate(20);
+        calculateRoute(true);
+      });
+    }
+
+    if (elements.cancelMapPickBtn) {
+      elements.cancelMapPickBtn.addEventListener('click', () => {
+        setMapPickTarget(null);
+      });
+    }
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.wp-input-wrap')) {
+        closeAllAutocompleteDropdowns();
+      }
+    });
+
+    window.addEventListener('online', updateOnlineStatus);
+    window.addEventListener('offline', updateOnlineStatus);
 
     // Modal Triggers
     if (elements.headerPhoneBtn) elements.headerPhoneBtn.addEventListener('click', openPhoneModal);
@@ -780,6 +928,684 @@
     });
   }
 
+  // --- ROUTE & MAP PLANNER ---
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function updateOnlineStatus() {
+    if (!elements.routeOfflineBadge) return;
+    elements.routeOfflineBadge.style.display = navigator.onLine ? 'none' : 'inline-block';
+  }
+
+  function getTileUrlForTheme() {
+    if (mapUsingOsmFallback) {
+      return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+    }
+    return state.darkTheme
+      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
+      : 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+  }
+
+  function updateMapThemeTiles() {
+    if (!mapInstance || !window.L) return;
+    const url = getTileUrlForTheme();
+    if (mapTileLayer) {
+      mapInstance.removeLayer(mapTileLayer);
+    }
+    mapTileLayer = window.L.tileLayer(url, {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap, &copy; CARTO'
+    });
+    mapTileLayer.on('tileerror', () => {
+      if (!mapUsingOsmFallback) {
+        mapUsingOsmFallback = true;
+        updateMapThemeTiles();
+      }
+    });
+    mapTileLayer.addTo(mapInstance);
+  }
+
+  function initRouteMap() {
+    if (!window.L || !elements.routeMap || mapInstance) return;
+    mapInstance = window.L.map(elements.routeMap, {
+      center: [54.9, 23.9],
+      zoom: 6,
+      zoomControl: true
+    });
+    updateMapThemeTiles();
+
+    mapInstance.on('click', async (e) => {
+      if (!state.activeMapPickId) return;
+      const wpId = state.activeMapPickId;
+      const wp = state.waypoints.find(w => w.id === wpId);
+      setMapPickTarget(null);
+      if (!wp) return;
+
+      const { lat, lng } = e.latlng;
+      await applyCoordinatesToWaypoint(wp, lat, lng);
+    });
+  }
+
+  async function applyCoordinatesToWaypoint(wp, lat, lon) {
+    wp.lat = lat;
+    wp.lon = lon;
+    const coordLabel = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+    wp.label = coordLabel;
+    wp.query = coordLabel;
+    renderWaypoints();
+    syncMapMarkers();
+
+    const resolvedCount = state.waypoints.filter(w => w.lat !== null && w.lon !== null).length;
+    if (resolvedCount >= 2) {
+      calculateRoute(false);
+    }
+
+    const place = await reverseGeocode(lat, lon);
+    if (place && wp.lat === lat && wp.lon === lon) {
+      wp.label = place.primary;
+      wp.query = place.fullLabel;
+      renderWaypoints();
+      syncMapMarkers();
+      if (state.routeDistanceMeters !== null) {
+        renderRouteSummary();
+      }
+    }
+  }
+
+  function getWaypointRole(index, total) {
+    if (index === 0) {
+      return { kind: 'start', badge: 'A', name: 'Start', placeholder: 'Start city or address...' };
+    }
+    if (index === total - 1) {
+      return { kind: 'end', badge: 'B', name: 'Destination', placeholder: 'Destination city or address...' };
+    }
+    return { kind: 'stop', badge: String(index), name: `Stop ${index}`, placeholder: `Stop / detour ${index} (e.g. pickup)...` };
+  }
+
+  function setMapPickTarget(wpId) {
+    state.activeMapPickId = wpId;
+    if (elements.routeMapWrapper) {
+      elements.routeMapWrapper.classList.toggle('picking', Boolean(wpId));
+    }
+    if (elements.mapPickBanner && elements.mapPickText) {
+      if (wpId) {
+        const idx = state.waypoints.findIndex(w => w.id === wpId);
+        const role = idx >= 0 ? getWaypointRole(idx, state.waypoints.length) : { name: 'stop' };
+        elements.mapPickText.textContent = `📌 Tap anywhere on the map to set ${role.name}`;
+        elements.mapPickBanner.style.display = 'flex';
+      } else {
+        elements.mapPickBanner.style.display = 'none';
+      }
+    }
+    renderWaypoints();
+  }
+
+  function closeAllAutocompleteDropdowns() {
+    if (!elements.waypointsContainer) return;
+    elements.waypointsContainer.querySelectorAll('.autocomplete-dropdown.open').forEach(el => {
+      el.classList.remove('open');
+    });
+    elements.waypointsContainer.querySelectorAll('.waypoint-row.has-dropdown').forEach(el => {
+      el.classList.remove('has-dropdown');
+    });
+  }
+
+  function renderWaypoints() {
+    if (!elements.waypointsContainer) return;
+    const total = state.waypoints.length;
+
+    elements.waypointsContainer.innerHTML = state.waypoints.map((wp, index) => {
+      const role = getWaypointRole(index, total);
+      const isPicking = state.activeMapPickId === wp.id;
+      const isResolved = wp.lat !== null && wp.lon !== null;
+      const showClear = wp.query && wp.query.length > 0;
+      const canRemove = role.kind === 'stop';
+
+      return `
+        <div class="waypoint-row" data-wp-row="${escapeHtml(wp.id)}">
+          <div class="wp-badge ${role.kind}" title="${escapeHtml(role.name)}">${role.badge}</div>
+          <div class="wp-input-wrap">
+            <input
+              type="text"
+              class="wp-input ${isResolved ? 'resolved' : ''}"
+              data-wp-input="${escapeHtml(wp.id)}"
+              value="${escapeHtml(wp.query)}"
+              placeholder="${escapeHtml(role.placeholder)}"
+              autocomplete="off"
+              aria-label="${escapeHtml(role.name)}"
+            >
+            ${showClear ? `<button type="button" class="wp-clear-btn" data-wp-clear="${escapeHtml(wp.id)}" title="Clear" aria-label="Clear ${escapeHtml(role.name)}">&times;</button>` : ''}
+            <div class="autocomplete-dropdown" data-wp-dropdown="${escapeHtml(wp.id)}"></div>
+          </div>
+          <div class="wp-actions">
+            <button type="button" class="wp-icon-btn wp-pick-btn ${isPicking ? 'active' : ''}" data-wp-pick="${escapeHtml(wp.id)}" title="Pick on map" aria-label="Pick ${escapeHtml(role.name)} on map">📍</button>
+            ${canRemove ? `<button type="button" class="wp-icon-btn wp-remove-btn" data-wp-remove="${escapeHtml(wp.id)}" title="Remove stop" aria-label="Remove stop">&times;</button>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    // Wire events for waypoint rows
+    elements.waypointsContainer.querySelectorAll('[data-wp-input]').forEach(input => {
+      const wpId = input.dataset.wpInput;
+      input.addEventListener('input', (e) => {
+        const wp = state.waypoints.find(w => w.id === wpId);
+        if (!wp) return;
+        wp.query = e.target.value;
+        wp.lat = null;
+        wp.lon = null;
+        wp.label = '';
+        input.classList.remove('resolved');
+        clearRouteLineOnly();
+        syncMapMarkers();
+
+        // Ensure clear button visibility tracks typed text
+        const row = input.closest('.waypoint-row');
+        const existingClear = row ? row.querySelector('[data-wp-clear]') : null;
+        if (wp.query.length > 0 && !existingClear) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'wp-clear-btn';
+          btn.dataset.wpClear = wpId;
+          btn.title = 'Clear';
+          btn.innerHTML = '&times;';
+          btn.addEventListener('click', () => clearWaypoint(wpId));
+          input.parentElement.insertBefore(btn, input.nextSibling);
+        } else if (wp.query.length === 0 && existingClear) {
+          existingClear.remove();
+        }
+
+        schedulePlaceSearch(wpId, wp.query);
+      });
+
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const dropdown = elements.waypointsContainer.querySelector(`[data-wp-dropdown="${wpId}"]`);
+          const firstItem = dropdown ? dropdown.querySelector('.autocomplete-item') : null;
+          if (firstItem && dropdown.classList.contains('open')) {
+            firstItem.dispatchEvent(new Event('pointerdown'));
+          } else {
+            closeAllAutocompleteDropdowns();
+            calculateRoute(true);
+          }
+        }
+      });
+    });
+
+    elements.waypointsContainer.querySelectorAll('[data-wp-clear]').forEach(btn => {
+      btn.addEventListener('click', () => clearWaypoint(btn.dataset.wpClear));
+    });
+
+    elements.waypointsContainer.querySelectorAll('[data-wp-pick]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        vibrate(15);
+        const id = btn.dataset.wpPick;
+        setMapPickTarget(state.activeMapPickId === id ? null : id);
+      });
+    });
+
+    elements.waypointsContainer.querySelectorAll('[data-wp-remove]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        vibrate(15);
+        const id = btn.dataset.wpRemove;
+        if (state.activeMapPickId === id) {
+          setMapPickTarget(null);
+        }
+        state.waypoints = state.waypoints.filter(w => w.id !== id);
+        renderWaypoints();
+        syncMapMarkers();
+        const validCount = state.waypoints.filter(w => w.lat !== null && w.lon !== null).length;
+        if (validCount >= 2) {
+          calculateRoute(false);
+        } else {
+          clearRouteLineOnly();
+        }
+      });
+    });
+  }
+
+  function clearWaypoint(wpId) {
+    const wp = state.waypoints.find(w => w.id === wpId);
+    if (!wp) return;
+    wp.query = '';
+    wp.label = '';
+    wp.lat = null;
+    wp.lon = null;
+    clearRouteLineOnly();
+    renderWaypoints();
+    syncMapMarkers();
+    const input = elements.waypointsContainer.querySelector(`[data-wp-input="${wpId}"]`);
+    if (input) input.focus();
+  }
+
+  function schedulePlaceSearch(wpId, query) {
+    if (searchTimers[wpId]) clearTimeout(searchTimers[wpId]);
+    if (searchControllers[wpId]) {
+      searchControllers[wpId].abort();
+      delete searchControllers[wpId];
+    }
+
+    const trimmed = query.trim();
+    const dropdown = elements.waypointsContainer.querySelector(`[data-wp-dropdown="${wpId}"]`);
+    if (trimmed.length < 2) {
+      if (dropdown) {
+        dropdown.classList.remove('open');
+        dropdown.innerHTML = '';
+        const row = dropdown.closest('.waypoint-row');
+        if (row) row.classList.remove('has-dropdown');
+      }
+      return;
+    }
+
+    searchTimers[wpId] = setTimeout(async () => {
+      const controller = new AbortController();
+      searchControllers[wpId] = controller;
+      try {
+        const results = await searchPlaces(trimmed, controller.signal);
+        if (controller.signal.aborted) return;
+        renderAutocompleteDropdown(wpId, results);
+      } catch (err) {
+        if (err && err.name !== 'AbortError') {
+          renderAutocompleteDropdown(wpId, []);
+        }
+      }
+    }, 280);
+  }
+
+  function renderAutocompleteDropdown(wpId, results) {
+    if (!elements.waypointsContainer) return;
+    const dropdown = elements.waypointsContainer.querySelector(`[data-wp-dropdown="${wpId}"]`);
+    if (!dropdown) return;
+
+    closeAllAutocompleteDropdowns();
+    const row = dropdown.closest('.waypoint-row');
+    if (row) row.classList.add('has-dropdown');
+
+    if (!results || results.length === 0) {
+      dropdown.innerHTML = `<div class="autocomplete-empty">${navigator.onLine ? 'No matching places found' : 'Offline — enter distance manually'}</div>`;
+      dropdown.classList.add('open');
+      return;
+    }
+
+    dropdown.innerHTML = results.map((item, idx) => `
+      <button type="button" class="autocomplete-item" data-ac-idx="${idx}">
+        <span class="autocomplete-main">${escapeHtml(item.primary)}</span>
+        ${item.secondary ? `<span class="autocomplete-sub">${escapeHtml(item.secondary)}</span>` : ''}
+      </button>
+    `).join('');
+    dropdown.classList.add('open');
+
+    dropdown.querySelectorAll('.autocomplete-item').forEach(itemBtn => {
+      const idx = parseInt(itemBtn.dataset.acIdx, 10);
+      const handler = (e) => {
+        e.preventDefault();
+        selectWaypointPlace(wpId, results[idx]);
+      };
+      itemBtn.addEventListener('pointerdown', handler);
+      itemBtn.addEventListener('mousedown', handler);
+    });
+  }
+
+  function selectWaypointPlace(wpId, place) {
+    const wp = state.waypoints.find(w => w.id === wpId);
+    if (!wp || !place) return;
+    wp.lat = place.lat;
+    wp.lon = place.lon;
+    wp.label = place.primary;
+    wp.query = place.fullLabel;
+
+    closeAllAutocompleteDropdowns();
+    renderWaypoints();
+    syncMapMarkers();
+
+    const startWp = state.waypoints[0];
+    const endWp = state.waypoints[state.waypoints.length - 1];
+    const hasUnresolvedTypedStop = state.waypoints.some(w => w.query.trim().length > 0 && w.lat === null);
+
+    if (startWp && endWp && startWp.lat !== null && endWp.lat !== null && !hasUnresolvedTypedStop) {
+      calculateRoute(false);
+    } else if (mapInstance) {
+      mapInstance.setView([place.lat, place.lon], Math.max(mapInstance.getZoom(), 9));
+    }
+  }
+
+  async function searchPlaces(query, signal) {
+    const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=5`;
+    try {
+      const res = await fetch(photonUrl, { signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.features)) {
+          return data.features.map(f => {
+            const p = f.properties || {};
+            const primaryParts = [p.name || p.street, p.housenumber].filter(Boolean);
+            const primary = primaryParts.join(' ') || p.city || p.town || p.village || p.country || query;
+            const contextParts = [p.city || p.town || p.village, p.state, p.country].filter(Boolean);
+            const uniqueSecondary = contextParts.filter(part => part !== primary);
+            const secondary = uniqueSecondary.join(', ');
+            const fullLabel = secondary ? `${primary}, ${secondary}` : primary;
+            return {
+              primary,
+              secondary,
+              fullLabel,
+              lat: f.geometry.coordinates[1],
+              lon: f.geometry.coordinates[0]
+            };
+          });
+        }
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+    }
+
+    // Nominatim fallback
+    const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&addressdetails=1&q=${encodeURIComponent(query)}`;
+    const nomRes = await fetch(nomUrl, { signal });
+    if (!nomRes.ok) throw new Error('Geocoding failed');
+    const nomData = await nomRes.json();
+    return (Array.isArray(nomData) ? nomData : []).map(item => {
+      const parts = (item.display_name || '').split(',').map(s => s.trim()).filter(Boolean);
+      const primary = item.name || parts[0] || query;
+      const secondary = parts.slice(parts[0] === primary ? 1 : 0, 4).join(', ');
+      return {
+        primary,
+        secondary,
+        fullLabel: secondary ? `${primary}, ${secondary}` : primary,
+        lat: parseFloat(item.lat),
+        lon: parseFloat(item.lon)
+      };
+    });
+  }
+
+  async function reverseGeocode(lat, lon) {
+    try {
+      const res = await fetch(`https://photon.komoot.io/reverse?lon=${lon}&lat=${lat}`);
+      if (res.ok) {
+        const data = await res.json();
+        const f = data && data.features && data.features[0];
+        if (f && f.properties) {
+          const p = f.properties;
+          const primary = p.name || p.city || p.town || p.village || p.street || p.country;
+          const secondary = [p.city || p.town || p.village, p.country].filter(part => part && part !== primary).join(', ');
+          if (primary) {
+            return {
+              primary,
+              fullLabel: secondary ? `${primary}, ${secondary}` : primary
+            };
+          }
+        }
+      }
+    } catch (e) {}
+
+    try {
+      const nomRes = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}`);
+      if (nomRes.ok) {
+        const item = await nomRes.json();
+        const addr = item.address || {};
+        const primary = item.name || addr.city || addr.town || addr.village || addr.road || addr.country;
+        const secondary = [addr.city || addr.town || addr.village, addr.country].filter(part => part && part !== primary).join(', ');
+        if (primary) {
+          return {
+            primary,
+            fullLabel: secondary ? `${primary}, ${secondary}` : primary
+          };
+        }
+      }
+    } catch (e) {}
+
+    return null;
+  }
+
+  function syncMapMarkers() {
+    if (!mapInstance || !window.L) return;
+
+    Object.values(waypointMarkers).forEach(marker => mapInstance.removeLayer(marker));
+    waypointMarkers = {};
+
+    const total = state.waypoints.length;
+    const bounds = [];
+
+    state.waypoints.forEach((wp, index) => {
+      if (wp.lat === null || wp.lon === null) return;
+      const role = getWaypointRole(index, total);
+      const icon = window.L.divIcon({
+        className: 'custom-map-pin-wrapper',
+        html: `<div class="custom-map-pin ${role.kind}">${role.badge}</div>`,
+        iconSize: [26, 26],
+        iconAnchor: [13, 13]
+      });
+
+      const marker = window.L.marker([wp.lat, wp.lon], {
+        icon,
+        draggable: true
+      }).addTo(mapInstance);
+
+      marker.bindTooltip(`${role.name}: ${wp.label || wp.query}`, { direction: 'top', offset: [0, -10] });
+      marker.on('dragend', async (ev) => {
+        const pos = ev.target.getLatLng();
+        await applyCoordinatesToWaypoint(wp, pos.lat, pos.lng);
+      });
+
+      waypointMarkers[wp.id] = marker;
+      bounds.push([wp.lat, wp.lon]);
+    });
+
+    if (bounds.length === 1) {
+      mapInstance.setView(bounds[0], Math.max(mapInstance.getZoom(), 9));
+    } else if (bounds.length >= 2 && !routeLineLayer) {
+      mapInstance.fitBounds(bounds, { padding: [28, 28] });
+    }
+  }
+
+  function clearRouteLineOnly() {
+    if (mapInstance) {
+      if (routeHaloLayer) {
+        mapInstance.removeLayer(routeHaloLayer);
+        routeHaloLayer = null;
+      }
+      if (routeLineLayer) {
+        mapInstance.removeLayer(routeLineLayer);
+        routeLineLayer = null;
+      }
+    }
+    state.routeDistanceMeters = null;
+    state.routeDurationSeconds = null;
+    state.routeLegs = [];
+    renderRouteSummary();
+  }
+
+  function resetRoutePlanner() {
+    nextStopSeq = 1;
+    state.waypoints = [
+      { id: 'wp-start', query: '', label: '', lat: null, lon: null },
+      { id: 'wp-end', query: '', label: '', lat: null, lon: null }
+    ];
+    setMapPickTarget(null);
+    clearRouteLineOnly();
+    renderWaypoints();
+    syncMapMarkers();
+  }
+
+  async function calculateRoute(fromManualButton = false) {
+    if (!navigator.onLine) {
+      updateOnlineStatus();
+      if (fromManualButton) {
+        showToast('Offline — enter distance manually');
+      }
+      return;
+    }
+
+    if (fromManualButton && elements.calcRouteBtn) {
+      elements.calcRouteBtn.disabled = true;
+      elements.calcRouteBtn.textContent = 'Routing...';
+    }
+
+    try {
+      if (fromManualButton) {
+        for (const wp of state.waypoints) {
+          if (wp.query.trim().length > 0 && wp.lat === null) {
+            try {
+              const results = await searchPlaces(wp.query.trim());
+              if (results && results[0]) {
+                wp.lat = results[0].lat;
+                wp.lon = results[0].lon;
+                wp.label = results[0].primary;
+                wp.query = results[0].fullLabel;
+              }
+            } catch (e) {}
+          }
+        }
+        renderWaypoints();
+        syncMapMarkers();
+      }
+
+      const validStops = state.waypoints.filter(w => w.lat !== null && w.lon !== null);
+      if (validStops.length < 2) {
+        if (fromManualButton) {
+          showToast('Enter at least a start & destination');
+        }
+        return;
+      }
+
+      if (routeAbortController) {
+        routeAbortController.abort();
+      }
+      routeAbortController = new AbortController();
+      const signal = routeAbortController.signal;
+
+      const coords = validStops.map(w => `${w.lon},${w.lat}`).join(';');
+      const osrmUrls = [
+        `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`,
+        `https://routing.openstreetmap.de/routed-car/route/v1/driving/${coords}?overview=full&geometries=geojson`
+      ];
+
+      let route = null;
+      for (const url of osrmUrls) {
+        try {
+          const res = await fetch(url, { signal });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.code === 'Ok' && data.routes && data.routes[0]) {
+              route = data.routes[0];
+              break;
+            }
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+        }
+      }
+
+      if (!route) {
+        showToast('Could not find driving route between stops');
+        return;
+      }
+
+      // Draw route polyline
+      clearRouteLineOnly();
+      if (mapInstance && window.L && route.geometry && Array.isArray(route.geometry.coordinates)) {
+        const latLngs = route.geometry.coordinates.map(c => [c[1], c[0]]);
+        routeHaloLayer = window.L.polyline(latLngs, {
+          color: '#0f172a',
+          weight: 7,
+          opacity: 0.55,
+          lineJoin: 'round'
+        }).addTo(mapInstance);
+        routeLineLayer = window.L.polyline(latLngs, {
+          color: '#10b981',
+          weight: 4,
+          opacity: 0.95,
+          lineJoin: 'round'
+        }).addTo(mapInstance);
+        mapInstance.fitBounds(routeLineLayer.getBounds(), { padding: [28, 28] });
+      }
+
+      state.routeDistanceMeters = route.distance;
+      state.routeDurationSeconds = route.duration;
+      state.routeLegs = (route.legs || []).map((leg, idx) => ({
+        fromLabel: validStops[idx] ? (validStops[idx].label || validStops[idx].query) : `Stop ${idx}`,
+        toLabel: validStops[idx + 1] ? (validStops[idx + 1].label || validStops[idx + 1].query) : `Stop ${idx + 1}`,
+        distanceMeters: leg.distance,
+        durationSeconds: leg.duration
+      }));
+
+      syncDistanceInputFromRoute();
+      calculate();
+      renderRouteSummary();
+      showToast('Route distance updated!');
+    } finally {
+      if (elements.calcRouteBtn) {
+        elements.calcRouteBtn.disabled = false;
+        elements.calcRouteBtn.textContent = 'Calculate Route';
+      }
+    }
+  }
+
+  function syncDistanceInputFromRoute() {
+    if (state.routeDistanceMeters === null || !elements.distanceInput) return;
+    const isMetric = state.unitSystem === 'metric';
+    const converted = isMetric
+      ? (state.routeDistanceMeters / 1000)
+      : (state.routeDistanceMeters / 1609.344);
+    elements.distanceInput.value = converted.toFixed(1);
+  }
+
+  function formatDuration(seconds) {
+    if (!seconds || seconds <= 0) return '0 min';
+    const totalMins = Math.round(seconds / 60);
+    const hrs = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    if (hrs === 0) return `${mins} min`;
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  }
+
+  function formatLegDistance(meters) {
+    const isMetric = state.unitSystem === 'metric';
+    const val = isMetric ? (meters / 1000) : (meters / 1609.344);
+    return `${val.toFixed(1)} ${isMetric ? 'km' : 'mi'}`;
+  }
+
+  function renderRouteSummary() {
+    if (!elements.routeSummaryBar || !elements.routeSummaryMain || !elements.routeLegsList) return;
+    if (state.routeDistanceMeters === null) {
+      elements.routeSummaryBar.style.display = 'none';
+      return;
+    }
+
+    const distText = formatLegDistance(state.routeDistanceMeters);
+    const durText = formatDuration(state.routeDurationSeconds);
+    const roundTripNote = state.isRoundTrip ? ' (2x Return active)' : '';
+
+    elements.routeSummaryMain.innerHTML = `
+      <span>🛣️ ${escapeHtml(distText)} · ⏱️ ${escapeHtml(durText)}${escapeHtml(roundTripNote)}</span>
+    `;
+
+    if (state.routeLegs.length > 1) {
+      elements.routeLegsList.innerHTML = state.routeLegs.map(leg => `
+        <span class="route-leg-chip">${escapeHtml(leg.fromLabel)} → ${escapeHtml(leg.toLabel)}: ${escapeHtml(formatLegDistance(leg.distanceMeters))}</span>
+      `).join('');
+      elements.routeLegsList.style.display = 'flex';
+    } else {
+      elements.routeLegsList.innerHTML = '';
+      elements.routeLegsList.style.display = 'none';
+    }
+
+    elements.routeSummaryBar.style.display = 'flex';
+  }
+
+  function getActiveRouteTitle() {
+    if (state.routeDistanceMeters === null) return '';
+    const validStops = state.waypoints.filter(w => w.lat !== null && w.lon !== null);
+    if (validStops.length < 2) return '';
+    return validStops.map(w => w.label || w.query).filter(Boolean).join(' → ');
+  }
+
   // --- MODAL HELPERS ---
   function openModal(modal) {
     if (modal) {
@@ -823,6 +1649,12 @@
     const r = calculationResult;
     const unitFuel = r.isMetric ? 'L' : 'gal';
     const unitDist = r.isMetric ? 'km' : 'mi';
+    const routeTitle = getActiveRouteTitle();
+
+    let routeDesc = '';
+    if (state.mode === 'distance' && routeTitle) {
+      routeDesc = `🗺️ Route: ${routeTitle}\n`;
+    }
 
     let tripDesc = '';
     if (state.mode === 'distance' && r.distance > 0) {
@@ -837,7 +1669,7 @@
     const shareText = 
 `🚗 Carpool Fuel Split:
 --------------------------------
-${tripDesc}⛽ Fuel: ${r.fuelBurned.toFixed(1)} ${unitFuel} (${state.currency}${formatMoney(r.fuelCost)})
+${routeDesc}${tripDesc}⛽ Fuel: ${r.fuelBurned.toFixed(1)} ${unitFuel} (${state.currency}${formatMoney(r.fuelCost)})
 ${extraDesc}💰 Total Trip Cost: ${state.currency}${formatMoney(r.totalTripCost)}
 👥 Split among: ${r.people} people (${r.includeDriver ? 'driver included' : 'passengers only'})
 --------------------------------
@@ -891,7 +1723,8 @@ Calculated with SplitRide 📱`;
       people: r.people,
       fuelBurned: r.fuelBurned.toFixed(1),
       currency: state.currency,
-      mode: state.mode
+      mode: state.mode,
+      routeTitle: getActiveRouteTitle()
     };
 
     state.history.unshift(trip);
@@ -916,6 +1749,7 @@ Calculated with SplitRide 📱`;
       <div class="history-item">
         <div class="history-info">
           <span class="history-details">${item.currency}${formatMoney(item.perPerson)} / person</span>
+          ${item.routeTitle ? `<span class="history-date" style="color: var(--accent);">🗺️ ${escapeHtml(item.routeTitle)}</span>` : ''}
           <span class="history-date">${item.date} • ${item.people} people • ${item.fuelBurned} ${state.unitSystem === 'metric' ? 'L' : 'gal'}</span>
         </div>
         <div class="history-cost">

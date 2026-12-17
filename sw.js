@@ -1,9 +1,11 @@
-const CACHE_NAME = 'splitride-v6';
+const CACHE_NAME = 'splitride-v7';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
   './style.css',
+  './leaflet.css',
   './app.js',
+  './leaflet.min.js',
   './qrcode.min.js',
   './manifest.json',
   './icon-192.png',
@@ -35,6 +37,12 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  // Let cross-origin map tiles, geocoding, and OSRM requests bypass Service Worker cache
+  const requestUrl = new URL(event.request.url);
+  if (requestUrl.origin !== self.location.origin) {
+    return;
+  }
+
   // Respond from Cache First, fallback to network
   event.respondWith(
     caches.match(event.request, { ignoreSearch: true }).then((cachedResponse) => {
